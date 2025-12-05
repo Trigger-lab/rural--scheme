@@ -17,19 +17,6 @@ except Exception as e:
     print(f"Error opening serial port: {e}")
     ser = None
 
-# ---------------- Database Setup ----------------
-conn = sqlite3.connect("patients.db")
-c = conn.cursor()
-c.execute("""
-CREATE TABLE IF NOT EXISTS patients (
-    idx INTEGER PRIMARY KEY,
-    patient_id TEXT,
-    name TEXT,
-    household TEXT
-)
-""")
-conn.commit()
-
 # ---------------- Thread-safe Queue ----------------
 serial_queue = queue.Queue()
 
@@ -37,6 +24,25 @@ serial_queue = queue.Queue()
 patient_table = None  # Will be initialized in GUI setup
 output_text = None    # Will be initialized in GUI setup
 comments_text = None  # Will be initialized in GUI setup
+
+# ---------------- Database Functions ----------------
+def init_database():
+    """Initialize database in the main thread"""
+    conn = sqlite3.connect("patients.db", check_same_thread=False)
+    c = conn.cursor()
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS patients (
+        idx INTEGER PRIMARY KEY,
+        patient_id TEXT,
+        name TEXT,
+        household TEXT
+    )
+    """)
+    conn.commit()
+    return conn, c
+
+# Initialize database in main thread
+conn, c = init_database()
 
 # ---------------- Command Functions ----------------
 def send_command(cmd):
@@ -97,20 +103,46 @@ def next_vitals():
             time.sleep(0.1)
         append_output(f">>> Sent: {line}")
 
-def add_patient_to_db(idx, patient_id, name, household):
-    c.execute("INSERT OR REPLACE INTO patients (idx, patient_id, name, household) VALUES (?, ?, ?, ?)",
-              (idx, patient_id, name, household))
-    conn.commit()
-    refresh_patient_table()
+def add_patient_to_db_thread_safe(idx, patient_id, name, household):
+    """Thread-safe database operation"""
+    try:
+        # Use the main thread's connection
+        conn_local = sqlite3.connect("patients.db", check_same_thread=False)
+        c_local = conn_local.cursor()
+        c_local.execute("INSERT OR REPLACE INTO patients (idx, patient_id, name, household) VALUES (?, ?, ?, ?)",
+                       (idx, patient_id, name, household))
+        conn_local.commit()
+        
+        # Schedule UI update in main thread
+        root.after(0, lambda: refresh_patient_table_ui())
+    except Exception as e:
+        print(f"Database error: {e}")
 
-def refresh_patient_table():
+def refresh_patient_table_ui():
+    """Update the UI with current database data"""
     if patient_table is None:
         return
         
+    # Clear current table
     for row in patient_table.get_children():
         patient_table.delete(row)
-    for row in c.execute("SELECT * FROM patients ORDER BY idx"):
-        patient_table.insert("", tk.END, values=row)
+    
+    # Get data from database
+    try:
+        conn_local = sqlite3.connect("patients.db", check_same_thread=False)
+        c_local = conn_local.cursor()
+        for row in c_local.execute("SELECT * FROM patients ORDER BY idx"):
+            patient_table.insert("", tk.END, values=row)
+    except Exception as e:
+        print(f"Error refreshing table: {e}")
+
+def add_patient_to_db(idx, patient_id, name, household):
+    """Wrapper for thread-safe database operation"""
+    add_patient_to_db_thread_safe(idx, patient_id, name, household)
+
+def refresh_patient_table():
+    """Wrapper for thread-safe UI update"""
+    refresh_patient_table_ui()
 
 # ---------------- GUI ----------------
 root = tk.Tk()
@@ -300,7 +332,8 @@ def read_serial():
                         match = pat_regex.search(line)
                         if match:
                             idx, pid, name, hh = match.groups()
-                            add_patient_to_db(int(idx), pid, name, hh)
+                            # Use thread-safe database operation
+                            add_patient_to_db_thread_safe(int(idx), pid, name, hh)
             except Exception as e:
                 append_output(f"[RX ERROR] {e}")
         time.sleep(0.01)
