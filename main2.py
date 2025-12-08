@@ -8,7 +8,7 @@ import time
 import queue
 
 # ---------------- Serial Setup ----------------
-SERIAL_PORT = "/dev/ttyUSB0"  # Change to your ESP32 port on Raspberry Pi
+SERIAL_PORT = "/dev/ttyUSB0"  # Change to your ESP32 port
 BAUD_RATE = 115200
 
 try:
@@ -76,9 +76,100 @@ def request_comment():
     send_command(f"SELECT {patient_idx}")
     send_command("COMMENT")
 
+# ---------------- Virtual Keyboard Dialog ----------------
+def show_virtual_keyboard(title, prompt, allowed_chars=None, initial_text=""):
+    """
+    Opens a Toplevel window with a simple on-screen keyboard.
+    Returns the entered string or None if cancelled.
+    """
+    if allowed_chars is not None:
+        allowed_set = set(allowed_chars)
+    else:
+        allowed_set = None
+
+    result = {"value": None}
+
+    win = tk.Toplevel(root)
+    win.title(title)
+    win.configure(bg="#ecf0f1")
+    win.transient(root)
+    win.grab_set()  # modal
+
+    # Center window roughly
+    win.geometry("400x400+300+200")
+
+    tk.Label(win, text=prompt, font=('Arial', 12, 'bold'),
+             bg="#ecf0f1").pack(pady=(10, 5))
+
+    entry_var = tk.StringVar(value=initial_text)
+    entry = tk.Entry(win, textvariable=entry_var, font=('Consolas', 14),
+                     justify='center')
+    entry.pack(pady=(0, 10), padx=10, fill='x')
+    entry.focus_set()
+
+    # Keyboard frame
+    kb_frame = tk.Frame(win, bg="#ecf0f1")
+    kb_frame.pack(pady=5)
+
+    # Layout: digits + slash + controls
+    buttons = [
+        ['7', '8', '9'],
+        ['4', '5', '6'],
+        ['1', '2', '3'],
+        ['0', '/', '←'],
+        ['Clear', 'OK', 'Cancel']
+    ]
+
+    def on_char(ch):
+        text = entry_var.get()
+        if allowed_set is not None and ch not in allowed_set:
+            return
+        entry_var.set(text + ch)
+
+    def on_backspace():
+        entry_var.set(entry_var.get()[:-1])
+
+    def on_clear():
+        entry_var.set("")
+
+    def on_ok():
+        result["value"] = entry_var.get().strip()
+        win.destroy()
+
+    def on_cancel():
+        result["value"] = None
+        win.destroy()
+
+    for r, row in enumerate(buttons):
+        for c_idx, label in enumerate(row):
+            if label == '←':
+                cmd = on_backspace
+            elif label == 'Clear':
+                cmd = on_clear
+            elif label == 'OK':
+                cmd = on_ok
+            elif label == 'Cancel':
+                cmd = on_cancel
+            else:
+                cmd = lambda ch=label: on_char(ch)
+
+            btn = tk.Button(
+                kb_frame, text=label, width=6, height=2,
+                font=('Arial', 10, 'bold'),
+                command=cmd, bg="#bdc3c7", relief='raised'
+            )
+            btn.grid(row=r, column=c_idx, padx=3, pady=3, sticky='nsew')
+
+    # Allow pressing Enter / Esc
+    win.bind("<Return>", lambda e: on_ok())
+    win.bind("<Escape>", lambda e: on_cancel())
+
+    win.wait_window()
+    return result["value"]
+
 def next_vitals():
     """
-    Works with the new ESP32 code:
+    Works with the ESP32 code:
 
     - ESP32 prints prompts:
         Enter Systolic BP:
@@ -105,12 +196,21 @@ def next_vitals():
     # Step 2: Tell ESP32 to start vitals entry
     send_command("NEXT")
 
-    # Step 3: Prompt user for BP + HR ONLY (Temperature is read by ESP32)
-    bp = simpledialog.askstring("Blood Pressure", f"Enter BP for {patient_name} (e.g., 120/80):")
-    if bp is None:
+    # Step 3: Use virtual keyboard for BP + HR
+    bp = show_virtual_keyboard(
+        title="Blood Pressure",
+        prompt=f"Enter BP for {patient_name} (e.g., 120/80):",
+        allowed_chars="0123456789/"
+    )
+    if not bp:  # None or empty
         return
-    hr = simpledialog.askstring("Heart Rate", f"Enter Heart Rate for {patient_name} (BPM):")
-    if hr is None:
+
+    hr = show_virtual_keyboard(
+        title="Heart Rate",
+        prompt=f"Enter Heart Rate for {patient_name} (BPM):",
+        allowed_chars="0123456789"
+    )
+    if not hr:
         return
 
     # Split BP into systolic / diastolic
@@ -122,10 +222,7 @@ def next_vitals():
         messagebox.showerror("Format Error", "BP format must be like 120/80")
         return
 
-    # Step 4: Send vitals line by line as ESP32 readLineFromSerial() expects:
-    #  - Systolic line
-    #  - Diastolic line
-    #  - Heart rate line
+    # Step 4: Send vitals line by line
     lines_to_send = [systolic, diastolic, hr]
 
     for line in lines_to_send:
@@ -366,7 +463,7 @@ def read_serial():
 
                         if collecting_doctor_comment:
                             append_comment(line)
-                            # Heuristic: comment block usually ends after "At: ..."
+                            # End after "At: ..." line
                             if line.startswith("At: "):
                                 collecting_doctor_comment = False
                                 append_comment("="*60 + "\n")
@@ -380,7 +477,7 @@ def read_serial():
                         if m:
                             idx_str, name, pid = m.groups()
                             idx = int(idx_str)
-                            household = "N/A"  # ESP32 doesn't print household; placeholder
+                            household = "N/A"  # placeholder
                             add_patient_to_db_thread_safe(idx, pid, name, household)
 
             except Exception as e:
